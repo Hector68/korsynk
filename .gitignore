@@ -1,0 +1,18 @@
+# Build output
+/target
+
+# Book files are the user's own library and never belong in the repository
+/books/*
+!/books/.gitkeep
+
+# Runtime state: usernames, password hashes and reading positions
+/storage/*
+!/storage/.gitkeep
+
+# Local configuration (APP_KEY, host overrides)
+.env
+.env.*
+!.env.example
+
+*.log
+.DS_Store
