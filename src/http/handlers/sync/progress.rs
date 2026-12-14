@@ -6,6 +6,7 @@ use serde_json::json;
 
 use crate::http::handlers::sync::{authenticate, users::now_ms};
 use crate::services::library::Library;
+use crate::services::yandex::Yandex;
 
 #[laravel::input]
 #[derive(Default)]
@@ -31,6 +32,7 @@ pub struct ProgressUpload {
 
 pub async fn show(
     library: Inject<Library>,
+    yandex: Inject<Yandex>,
     Params(document): Params<String>,
     request: Request,
 ) -> Response {
@@ -38,6 +40,14 @@ pub async fn show(
         Ok(username) => username,
         Err(response) => return response,
     };
+
+    // A reader asking for a position should get the one the account has now. This is the only
+    // moment the server learns that something was read in Yandex Books since the last pull.
+    if yandex.enabled_for(&username)
+        && let Err(error) = yandex.sync_positions_forced(&username, &library).await
+    {
+        tracing::warn!(%error, "Yandex Books could not be refreshed before answering");
+    }
 
     let (book_key, book) = match library.book_key(&document) {
         Ok(resolved) => resolved,

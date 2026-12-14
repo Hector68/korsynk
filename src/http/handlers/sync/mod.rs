@@ -25,8 +25,12 @@ pub fn authenticate(request: &Request, library: &Library) -> Result<String, Resp
         };
     }
 
-    if let Some(username) = basic_username(request)
-        && library.user_key(&username).ok().flatten().is_some()
+    // Basic carries the password in the clear, so it is checked here: a reader that stores the
+    // MD5 key as its password and one that stores the password itself are both accepted.
+    if let Some((username, password)) = basic_credentials(request)
+        && let Ok(Some(stored)) = library.user_key(&username)
+        && (key_for(&password).eq_ignore_ascii_case(&stored)
+            || password.eq_ignore_ascii_case(&stored))
     {
         return Ok(username);
     }
@@ -34,7 +38,7 @@ pub fn authenticate(request: &Request, library: &Library) -> Result<String, Resp
     Err(unauthorized())
 }
 
-fn basic_username(request: &Request) -> Option<String> {
+fn basic_credentials(request: &Request) -> Option<(String, String)> {
     let header = request.header("authorization")?;
     let encoded = header
         .strip_prefix("Basic ")
@@ -42,9 +46,9 @@ fn basic_username(request: &Request) -> Option<String> {
     let decoded =
         base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded).ok()?;
     let decoded = String::from_utf8(decoded).ok()?;
-    let (username, _) = decoded.split_once(':')?;
+    let (username, password) = decoded.split_once(':')?;
 
-    Some(username.to_owned())
+    Some((username.to_owned(), password.to_owned()))
 }
 
 /// The key a reader must present for `password`, so `/users/auth` can be checked by hand.

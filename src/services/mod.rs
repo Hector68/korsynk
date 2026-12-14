@@ -1,4 +1,10 @@
 pub mod epub;
 pub mod library;
+pub mod moon;
+pub mod opds;
+pub mod optimizer;
 pub mod store;
 pub mod text;
+pub mod xhtml;
+pub mod yandex;
+pub mod yandex_session;
