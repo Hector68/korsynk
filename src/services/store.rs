@@ -55,6 +55,13 @@ pub struct Book {
     pub byte_size: i64,
     pub mtime_ms: i64,
     pub spine: Vec<SpineEntry>,
+    /// The Yandex Books document a downloaded file came from, so its CFI can be mapped onto this
+    /// exact byte stream.
+    #[serde(default)]
+    pub yandex_document_uuid: Option<String>,
+    /// The Yandex Books catalog uuid of the same book.
+    #[serde(default)]
+    pub yandex_book_uuid: Option<String>,
 }
 
 impl Book {
@@ -131,6 +138,9 @@ pub struct Progress {
     pub device: String,
     pub device_id: String,
     pub timestamp_ms: i64,
+    /// The Yandex Books CFI this position came from, kept for an exact mapping later.
+    #[serde(default)]
+    pub cfi: Option<String>,
     /// Positions Moon+ reported for this book, in its own chapter/offset coordinates.
     ///
     /// Its `spine` is a chapter index of its own paragraph model, not the EPUB spine index, so the
@@ -168,6 +178,13 @@ pub struct State {
     /// it has to outlive any single record.
     #[serde(default)]
     pub samples: BTreeMap<String, BTreeMap<String, Vec<MoonSample>>>,
+    /// `username -> book_key -> the exact `.po` line Moon+ last wrote`.
+    ///
+    /// Moon+'s own line is the only position that can be reproduced faithfully, so it is stored
+    /// verbatim and served back unchanged while Moon+ is still the device that owns the position.
+    /// It survives a reset for the same reason the samples do.
+    #[serde(default)]
+    pub moon_lines: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 /// Two percentages closer than this are the same position.
@@ -277,6 +294,13 @@ impl Store {
                 existing.byte_size = book.byte_size;
                 existing.mtime_ms = book.mtime_ms;
                 existing.spine = book.spine.clone();
+                // A rebuild must not lose the catalog link, which only the download sets.
+                if book.yandex_document_uuid.is_some() {
+                    existing.yandex_document_uuid = book.yandex_document_uuid.clone();
+                }
+                if book.yandex_book_uuid.is_some() {
+                    existing.yandex_book_uuid = book.yandex_book_uuid.clone();
+                }
                 id
             }
             None => {
@@ -289,6 +313,25 @@ impl Store {
         self.persist(&state)?;
 
         Ok(id)
+    }
+
+    /// Every registered user name, for work that has to touch all of them.
+    pub fn user_names(&self) -> Result<Vec<String>> {
+        Ok(self.read().users.keys().cloned().collect())
+    }
+
+    /// The book downloaded from Yandex under this document.
+    pub fn book_by_yandex_document(&self, document_uuid: &str) -> Result<Option<Book>> {
+        if document_uuid.is_empty() {
+            return Ok(None);
+        }
+
+        Ok(self
+            .read()
+            .books
+            .iter()
+            .find(|book| book.yandex_document_uuid.as_deref() == Some(document_uuid))
+            .cloned())
     }
 
     pub fn remove_missing_books(&self, keep: &[String]) -> Result<()> {
@@ -358,6 +401,31 @@ impl Store {
         self.persist(&state)?;
 
         Ok(true)
+    }
+
+    /// Remembers the exact `.po` line Moon+ wrote, even when the position itself loses.
+    pub fn remember_moon_line(&self, username: &str, book_key: &str, line: &str) -> Result<()> {
+        if line.trim().is_empty() {
+            return Ok(());
+        }
+
+        let mut state = self.write();
+        state
+            .moon_lines
+            .entry(username.to_owned())
+            .or_default()
+            .insert(book_key.to_owned(), line.trim().to_owned());
+
+        self.persist(&state)
+    }
+
+    /// The last `.po` line Moon+ itself wrote for this book.
+    pub fn moon_line(&self, username: &str, book_key: &str) -> Option<String> {
+        self.read()
+            .moon_lines
+            .get(username)
+            .and_then(|books| books.get(book_key))
+            .cloned()
     }
 
     /// Records a Moon+ position sample even when the position itself loses the timestamp race.

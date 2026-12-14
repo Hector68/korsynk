@@ -5,6 +5,8 @@
 //! codepoint outside non-visible elements, whitespace included, because that is what the reader
 //! counts. Whitespace-only runs are never used as anchors.
 
+use std::collections::HashMap;
+
 use quick_xml::Reader;
 use quick_xml::events::Event;
 
@@ -35,6 +37,11 @@ pub struct Chapter {
     pub runs: Vec<Run>,
     /// Codepoints up to the end of the last non-whitespace run.
     pub total: u32,
+    /// Codepoint offset of every element that carries an `id`, keyed by that id.
+    ///
+    /// A table of contents points at `chapter.xhtml#id`, and both the reader and Moon+ start
+    /// their chapter at that element, so this is what turns a TOC entry into a position.
+    pub anchors: HashMap<String, u32>,
 }
 
 #[derive(Default)]
@@ -87,7 +94,7 @@ impl Parser {
         }
     }
 
-    fn open(&mut self, tag: &str) {
+    fn open(&mut self, tag: &str, id: Option<&str>) {
         if self.body_depth.is_none() {
             if tag == "body" {
                 self.body_depth = Some(self.depth);
@@ -98,6 +105,12 @@ impl Parser {
         }
 
         self.flush();
+        if let Some(id) = id {
+            self.chapter
+                .anchors
+                .entry(id.to_owned())
+                .or_insert(self.visible);
+        }
         self.pending_text = true;
 
         let index = self
@@ -215,11 +228,13 @@ pub fn parse(xhtml: &str) -> Chapter {
         match event {
             Event::Start(element) => {
                 let tag = local_name(element.name().as_ref()).to_ascii_lowercase();
-                parser.open(&tag);
+                let id = element_id(&element);
+                parser.open(&tag, id.as_deref());
             }
             Event::Empty(element) => {
                 let tag = local_name(element.name().as_ref()).to_ascii_lowercase();
-                parser.open(&tag);
+                let id = element_id(&element);
+                parser.open(&tag, id.as_deref());
                 parser.close(&tag);
             }
             Event::End(element) => {
@@ -378,6 +393,23 @@ pub fn parse_xpath(xpath: &str) -> Option<Locator> {
 
 fn local_name(name: &str) -> &str {
     name.rsplit_once(':').map_or(name, |(_, local)| local)
+}
+
+/// The `id` of an element, which is what a table of contents points at.
+fn element_id(element: &quick_xml::events::BytesStart<'_>) -> Option<String> {
+    for attribute in element.attributes().flatten() {
+        if local_name(attribute.key.as_ref()) == "id" {
+            let value = attribute
+                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                .ok()?
+                .into_owned();
+            if !value.is_empty() {
+                return Some(value);
+            }
+        }
+    }
+
+    None
 }
 
 fn resolve_entity(reference: &quick_xml::events::BytesRef<'_>) -> Option<char> {

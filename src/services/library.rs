@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::services::epub;
-use crate::services::store::{Book, MoonSample, Progress, Store};
+use crate::services::moon;
+use crate::services::store::{Book, Progress, Store};
 use crate::services::text::{self, Chapter};
 use crate::support::document_id;
 
@@ -23,6 +24,7 @@ pub struct Library {
     books_dir: PathBuf,
     store: Store,
     chapters: Mutex<HashMap<(i64, usize), Arc<Chapter>>>,
+    moons: Mutex<HashMap<(i64, i64), Arc<moon::Index>>>,
 }
 
 impl Library {
@@ -33,7 +35,12 @@ impl Library {
             books_dir: books_dir.into(),
             store,
             chapters: Mutex::new(HashMap::new()),
+            moons: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn store(&self) -> &Store {
+        &self.store
     }
 
     pub fn books_dir(&self) -> &Path {
@@ -92,6 +99,16 @@ impl Library {
     }
 
     fn index_book(&self, path: &Path) -> laravel::Result<()> {
+        self.index_with_origin(path, None, None).map(|_| ())
+    }
+
+    /// Indexes one file, remembering the Yandex catalog entry it was downloaded for.
+    pub fn index_with_origin(
+        &self,
+        path: &Path,
+        document_uuid: Option<&str>,
+        book_uuid: Option<&str>,
+    ) -> laravel::Result<i64> {
         let filename = path
             .file_name()
             .and_then(|name| name.to_str())
@@ -116,6 +133,8 @@ impl Library {
             byte_size: metadata.len() as i64,
             mtime_ms,
             spine: meta.spine,
+            yandex_document_uuid: document_uuid.map(str::to_owned),
+            yandex_book_uuid: book_uuid.map(str::to_owned),
         };
 
         let id = self.store.upsert_book(&book)?;
@@ -130,12 +149,22 @@ impl Library {
             );
         }
 
+        if let Some(document_uuid) = document_uuid {
+            let from = format!("ya:{document_uuid}");
+            let to = format!("book:{id}");
+            for username in self.store.user_names()? {
+                if self.store.merge_record(&username, &from, &to)? {
+                    tracing::info!(book = %book.filename, "Moved a Yandex position onto the book");
+                }
+            }
+        }
+
         self.chapters
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .retain(|(book_id, _), _| *book_id != id);
 
-        Ok(())
+        Ok(id)
     }
 
     pub fn books(&self) -> laravel::Result<Vec<Book>> {
@@ -211,6 +240,68 @@ impl Library {
         let offset = (f64::from(chapter.total) * intra).round() as u32;
 
         Ok(chapter.xpath_for(spine, offset).unwrap_or_default())
+    }
+
+    /// Copies a Yandex Books position onto the record.
+    ///
+    /// Yandex reports whole percentages and a CFI that only means anything against its own copy of
+    /// the file. Once that copy is the one on disk, the percentage lands inside the right chapter
+    /// and the CFI is kept for an exact mapping later; before then the position waits under the
+    /// document id and is adopted as soon as the catalog serves the book.
+    pub fn apply_yandex_position(
+        &self,
+        username: &str,
+        document_uuid: &str,
+        percentage: f64,
+        cfi: Option<String>,
+        timestamp_ms: i64,
+    ) -> laravel::Result<bool> {
+        let book = self.store.book_by_yandex_document(document_uuid)?;
+
+        let (book_key, book_id, spine, char_offset, xpath) = match &book {
+            Some(book) => {
+                let (spine, intra) = book.locate(percentage);
+                let chapter = self.chapter(book, spine)?;
+                let offset = (f64::from(chapter.total) * intra).round() as u32;
+                let xpath = chapter
+                    .xpath_for(spine, offset)
+                    .unwrap_or_else(|| format!("/body/DocFragment[{}]/body", spine + 1));
+                (
+                    format!("book:{}", book.id),
+                    Some(book.id),
+                    spine,
+                    offset,
+                    xpath,
+                )
+            }
+            None => (format!("ya:{document_uuid}"), None, 0, 0, String::new()),
+        };
+
+        let progress = Progress {
+            book_key: book_key.clone(),
+            book_id,
+            spine,
+            char_offset,
+            xpath,
+            percentage,
+            device: "Yandex Books".to_owned(),
+            device_id: "yandex".to_owned(),
+            timestamp_ms,
+            cfi,
+            moon_samples: Vec::new(),
+        };
+
+        let accepted = self.store.save_progress(username, &progress)?;
+        if accepted {
+            tracing::info!(
+                book = %book_key,
+                percentage,
+                cfi = progress.cfi.as_deref().unwrap_or(""),
+                "Yandex Books position stored"
+            );
+        }
+
+        Ok(accepted)
     }
 
     pub fn chapter(&self, book: &Book, spine: usize) -> laravel::Result<Arc<Chapter>> {
@@ -334,7 +425,8 @@ impl Library {
             device: upload.device.to_owned(),
             device_id: upload.device_id.to_owned(),
             timestamp_ms: upload.timestamp_ms,
-            moon_samples: existing_samples(username, book.as_ref(), self)?,
+            cfi: None,
+            moon_samples: Vec::new(),
         };
 
         let accepted = self.store.save_progress(username, &progress)?;
@@ -349,41 +441,45 @@ impl Library {
         Ok(progress)
     }
 
-    /// Records a Moon+ `.po` line: a spine, a character offset, and a percentage.
+    /// Records a Moon+ `.po` line.
+    ///
+    /// `chapter` and `offset` are Moon+'s own table-of-contents coordinates, so they are converted
+    /// into an EPUB position through the book's table of contents; the reader then gets a real
+    /// XPath instead of one guessed from a percentage.
     pub fn record_position(
         &self,
         username: &str,
         book: &Book,
-        spine: usize,
-        char_offset: u32,
-        percentage: f64,
-        timestamp_ms: i64,
+        position: &Position,
+        raw: &str,
     ) -> laravel::Result<Progress> {
-        let spine = spine.min(book.spine.len().saturating_sub(1));
-        let chapter = self.chapter(book, spine)?;
-        let char_offset = char_offset.min(chapter.total.max(char_offset));
+        // A broken table of contents must not cost Moon+ its upload: it still gets its 201 and
+        // keeps the line it wrote, it just can't be placed inside the book.
+        let placed = match self.moon_index(book) {
+            Ok(index) => index.position(position.spine, position.char_offset),
+            Err(error) => {
+                tracing::warn!(book = %book.filename, %error, "Moon+ position cannot be placed");
+                None
+            }
+        };
 
-        // No XPath is built here on purpose: `spine` and `char_offset` are Moon+'s own chapter and
-        // offset, and turning them into an EPUB XPath points the reader into a different chapter
-        // near the start of the book. The reader gets an XPath derived from the percentage instead,
-        // which at least lands inside the same stretch of text.
-        let xpath = String::new();
-        let percentage = self.settle_percentage(Some(book), spine, char_offset, percentage);
+        let (spine, char_offset) = placed.unwrap_or((0, 0));
+        let xpath = match placed {
+            Some((spine, char_offset)) => self.chapter(book, spine)?.xpath_for(spine, char_offset),
+            None => None,
+        }
+        .unwrap_or_default();
 
-        let mut moon_samples = existing_samples(username, Some(book), self)?;
-        remember_sample(&mut moon_samples, percentage, spine, char_offset);
+        // Moon+'s own percentage comes from its pagination and drifts by whole percentage points
+        // from the reader's, so the position wins whenever it could be placed at all.
+        let percentage = match placed {
+            Some(_) => self.settle_percentage(Some(book), spine, char_offset, 0.0),
+            None => position.percentage.clamp(0.0, 1.0),
+        };
 
-        // The sample is worth keeping even when the position itself loses the timestamp race, so
-        // the next `GET` can still place Moon+ where it actually was.
-        self.store.upsert_moon_sample(
-            username,
-            &format!("book:{}", book.id),
-            &MoonSample {
-                percentage,
-                spine,
-                char_offset,
-            },
-        )?;
+        // Moon+'s own line is worth keeping even when the position loses the monotonic race.
+        self.store
+            .remember_moon_line(username, &format!("book:{}", book.id), raw)?;
 
         let progress = Progress {
             book_key: format!("book:{}", book.id),
@@ -394,15 +490,27 @@ impl Library {
             percentage,
             device: "Moon+ Reader".to_owned(),
             device_id: "moonreader".to_owned(),
-            timestamp_ms,
+            timestamp_ms: position.timestamp_ms,
+            cfi: None,
             moon_samples: Vec::new(),
         };
 
         let accepted = self.store.save_progress(username, &progress)?;
-        if !accepted {
+        if accepted {
             tracing::info!(
                 book = %book.filename,
-                incoming = percentage,
+                chapter = position.spine,
+                page = position.page,
+                offset = position.char_offset,
+                spine,
+                char_offset = progress.char_offset,
+                percentage = progress.percentage,
+                "Moon+ position placed inside the book"
+            );
+        } else {
+            tracing::info!(
+                book = %book.filename,
+                incoming = progress.percentage,
                 "Moon+ position ignored: the stored position is further"
             );
         }
@@ -414,29 +522,57 @@ impl Library {
     pub fn po_line(&self, username: &str, book: &Book) -> laravel::Result<Option<String>> {
         let book_key = format!("book:{}", book.id);
         let Some(progress) = self.store.progress(username, &book_key)? else {
-            return Ok(None);
+            return Ok(self.store.moon_line(username, &book_key));
         };
 
-        // Moon+ positions itself by its own chapter/offset pair and ignores the percentage, so a
-        // position recorded by the reader has to be expressed in those coordinates. Replaying the
-        // offset of a merely nearby sample would leave Moon+ exactly where it already stood — the
-        // percentage in the line would change while the position would not.
-        let samples = self.store.moon_samples(username, &book_key);
-        let (spine, char_offset) = moon_coordinates(&samples, progress.percentage)
-            .unwrap_or((progress.spine, progress.char_offset));
+        // Moon+ placed itself here last, so hand its own line back untouched: the extra fields it
+        // wrote (and its own precision) survive that way.
+        if progress.device_id == "moonreader"
+            && let Some(line) = self.store.moon_line(username, &book_key)
+        {
+            return Ok(Some(line));
+        }
+
+        // Otherwise the position belongs to another device and has to be expressed in Moon+'s
+        // chapter/offset coordinates. Its `.po` has no way to say "somewhere else" without one.
+        let page = self
+            .store
+            .moon_line(username, &book_key)
+            .and_then(|line| parse_po_line(&line))
+            .map_or(0, |position| position.page);
+
+        let index = match self.moon_index(book) {
+            Ok(index) => index,
+            Err(error) => {
+                tracing::warn!(book = %book.filename, %error, "Moon+ line cannot be built");
+
+                return Ok(self.store.moon_line(username, &book_key));
+            }
+        };
+        let Some((chapter, offset)) = index.coordinates(progress.spine, progress.char_offset) else {
+            // Without a table of contents there is no honest way to place Moon+, so it keeps the
+            // position it already had instead of being sent somewhere invented.
+            return Ok(self.store.moon_line(username, &book_key));
+        };
 
         Ok(Some(format!(
-            "{}*{}@0#{}:{}%",
+            "{}*{}@{}#{}:{}%",
             progress.timestamp_ms,
-            spine,
-            char_offset,
+            chapter,
+            page,
+            offset,
             format_percentage(progress.percentage)
         )))
     }
 
     /// The `.po` line for a book the index doesn't know yet, kept so Moon+ can sync with itself.
     pub fn orphan_po_line(&self, username: &str, name: &str) -> laravel::Result<Option<String>> {
-        let Some(progress) = self.store.progress(username, &format!("po:{name}"))? else {
+        let key = format!("po:{name}");
+        if let Some(line) = self.store.moon_line(username, &key) {
+            return Ok(Some(line));
+        }
+
+        let Some(progress) = self.store.progress(username, &key)? else {
             return Ok(None);
         };
 
@@ -454,31 +590,99 @@ impl Library {
         &self,
         username: &str,
         name: &str,
-        spine: usize,
-        char_offset: u32,
-        percentage: f64,
-        timestamp_ms: i64,
+        position: &Position,
+        raw: &str,
     ) -> laravel::Result<()> {
+        let book_key = format!("po:{name}");
+        self.store
+            .remember_moon_line(username, &book_key, raw)?;
+
         let progress = Progress {
-            book_key: format!("po:{name}"),
+            book_key,
             book_id: None,
-            spine,
-            char_offset,
+            spine: position.spine,
+            char_offset: position.char_offset,
             xpath: String::new(),
-            percentage,
+            percentage: position.percentage,
             device: "Moon+ Reader".to_owned(),
             device_id: "moonreader".to_owned(),
-            timestamp_ms,
-            moon_samples: vec![MoonSample {
-                percentage,
-                spine,
-                char_offset,
-            }],
+            timestamp_ms: position.timestamp_ms,
+            cfi: None,
+            moon_samples: Vec::new(),
         };
 
         self.store.save_progress(username, &progress)?;
 
         Ok(())
+    }
+
+    /// The book's table of contents with codepoint anchors, which is Moon+'s chapter model.
+    ///
+    /// Built lazily and cached: it needs every chapter parsed, and most books never go through
+    /// Moon+.
+    pub fn moon_index(&self, book: &Book) -> laravel::Result<Arc<moon::Index>> {
+        let key = (book.id, book.mtime_ms);
+        if let Some(index) = self
+            .moons
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            return Ok(index);
+        }
+
+        let points = match epub::read_nav(Path::new(&book.path)) {
+            Ok(points) => points,
+            Err(error) => {
+                tracing::warn!(book = %book.filename, %error, "EPUB has no readable table of contents");
+
+                Vec::new()
+            }
+        };
+
+        let mut before = Vec::with_capacity(book.spine.len());
+        let mut total = 0_u32;
+        for spine in 0..book.spine.len() {
+            before.push(total);
+            total += self.chapter(book, spine)?.total;
+        }
+
+        let mut chapters = Vec::new();
+        for point in points {
+            let Some(spine) = book.spine.iter().position(|entry| entry.href == point.href) else {
+                continue;
+            };
+            let offset = match point.fragment {
+                Some(fragment) => self
+                    .chapter(book, spine)?
+                    .anchors
+                    .get(&fragment)
+                    .copied()
+                    .unwrap_or(0),
+                None => 0,
+            };
+
+            chapters.push(moon::Chapter {
+                title: point.title,
+                spine,
+                offset,
+                absolute: before[spine].saturating_add(offset),
+            });
+        }
+
+        let index = Arc::new(moon::Index {
+            chapters,
+            before,
+            total,
+        });
+
+        self.moons
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(key, Arc::clone(&index));
+
+        Ok(index)
     }
 
     fn settle_percentage(
@@ -532,8 +736,12 @@ pub struct Upload<'a> {
 }
 
 pub struct Position {
+    /// Moon+'s `chapter`: a 1-based table-of-contents index, `0` before the first entry.
     pub spine: usize,
+    /// Moon+'s `offset`: codepoints from that entry's anchor.
     pub char_offset: u32,
+    /// Moon+'s `page` inside the chapter; always `0` for EPUB.
+    pub page: u32,
     pub percentage: f64,
     pub timestamp_ms: i64,
 }
@@ -550,7 +758,9 @@ pub fn parse_po_line(line: &str) -> Option<Position> {
     let (spine, rest) = rest.split_once('@')?;
     let spine: usize = spine.trim().parse().ok()?;
 
-    let (_, rest) = rest.split_once('#').unwrap_or(("", rest));
+    let (page, rest) = rest.split_once('#').unwrap_or((rest, ""));
+    let page: u32 = page.trim().parse().unwrap_or(0);
+
     let (offset, rest) = rest.split_once(':').unwrap_or((rest, ""));
     let char_offset: u32 = offset.trim().parse().unwrap_or(0);
 
@@ -566,6 +776,7 @@ pub fn parse_po_line(line: &str) -> Option<Position> {
     Some(Position {
         spine,
         char_offset,
+        page,
         percentage,
         timestamp_ms,
     })
@@ -582,149 +793,259 @@ fn normalise_timestamp(timestamp: i64) -> i64 {
     }
 }
 
-/// The samples already stored for this book, so a device upload doesn't drop them.
-fn existing_samples(
-    username: &str,
-    book: Option<&Book>,
-    library: &Library,
-) -> laravel::Result<Vec<MoonSample>> {
-    let Some(book) = book else {
-        return Ok(Vec::new());
-    };
-
-    Ok(library
-        .store
-        .moon_samples(username, &format!("book:{}", book.id)))
-}
-
-/// Places a percentage inside Moon+'s own coordinates: an exact sample when one is close, a point
-/// between the two samples that bracket it, or an offset scaled from the nearest sample when only
-/// one side of the book has been seen. Its chapter model isn't the EPUB's, so this is the only way
-/// to express a position the reader recorded.
-fn moon_coordinates(samples: &[MoonSample], percentage: f64) -> Option<(usize, u32)> {
-    let nearest = samples.iter().min_by(|left, right| {
-        (left.percentage - percentage)
-            .abs()
-            .total_cmp(&(right.percentage - percentage).abs())
-    })?;
-
-    if (nearest.percentage - percentage).abs() <= SAMPLE_TOLERANCE {
-        return Some((nearest.spine, nearest.char_offset));
-    }
-
-    let spine = nearest.spine;
-    let below = samples
-        .iter()
-        .filter(|sample| sample.spine == spine && sample.percentage <= percentage)
-        .max_by(|left, right| left.percentage.total_cmp(&right.percentage));
-    let above = samples
-        .iter()
-        .filter(|sample| sample.spine == spine && sample.percentage > percentage)
-        .min_by(|left, right| left.percentage.total_cmp(&right.percentage));
-
-    if let (Some(low), Some(high)) = (below, above) {
-        let span = high.percentage - low.percentage;
-        if span > f64::EPSILON {
-            let ratio = (percentage - low.percentage) / span;
-            let offset = f64::from(low.char_offset)
-                + ratio * (f64::from(high.char_offset) - f64::from(low.char_offset));
-
-            return Some((spine, land_early(offset, low.char_offset)));
-        }
-    }
-
-    let anchor = below.or(above)?;
-    if anchor.percentage <= f64::EPSILON {
-        return Some((anchor.spine, anchor.char_offset));
-    }
-
-    let offset = f64::from(anchor.char_offset) * percentage / anchor.percentage;
-    let floor = below.map_or(0, |sample| sample.char_offset);
-
-    Some((anchor.spine, land_early(offset, floor)))
-}
-
-/// Rounds an estimated offset down by a small margin: Moon+'s coordinates come from its own
-/// paragraph model, so the mapping can be a page or two out in either direction, and re-reading a
-/// page is a smaller nuisance than skipping one.
-fn land_early(offset: f64, floor: u32) -> u32 {
-    let offset = offset.max(0.0).round() as u32;
-
-    offset.saturating_sub(MOON_EARLY_CHARS).max(floor)
-}
-
-/// Keeps one sample per Moon+ position, ordered by percentage so lookup stays simple.
-fn remember_sample(samples: &mut Vec<MoonSample>, percentage: f64, spine: usize, char_offset: u32) {
-    samples.retain(|sample| !(sample.spine == spine && sample.char_offset == char_offset));
-    samples.push(MoonSample {
-        percentage,
-        spine,
-        char_offset,
-    });
-    samples.sort_by(|left, right| left.percentage.total_cmp(&right.percentage));
-
-    if samples.len() > MAX_MOON_SAMPLES {
-        samples.remove(0);
-    }
-}
-
-const MAX_MOON_SAMPLES: usize = 64;
-
-/// How far a remembered Moon+ sample may be from the current position before the sample is
-/// considered too stale to reuse. This has to stay near "the same page": a wider window would
-/// answer a reader position with the offset of a Moon+ position a few pages away, and Moon+ would
-/// keep showing where it already was.
-const SAMPLE_TOLERANCE: f64 = 0.001;
-
-/// How far before the mapped position Moon+ is placed, counted in its own character offsets —
-/// roughly two of its pages, so a reader position is met from before rather than overshot.
-const MOON_EARLY_CHARS: u32 = 2_000;
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample(percentage: f64, char_offset: u32) -> MoonSample {
-        MoonSample {
-            percentage,
+    #[test]
+    fn parses_a_moon_line() {
+        let parsed = parse_po_line("1703297605115*21@0#4826:11.1%").unwrap();
+
+        assert_eq!(parsed.spine, 21);
+        assert_eq!(parsed.page, 0);
+        assert_eq!(parsed.char_offset, 4826);
+        assert!((parsed.percentage - 0.111).abs() < 1e-9);
+        assert_eq!(parsed.timestamp_ms, 1_703_297_605_115);
+    }
+
+    #[test]
+    fn keeps_the_extra_fields_of_a_moon_line() {
+        // Moon+ writes the page inside the chapter as a second field; dropping it would move the
+        // position within the chapter.
+        let parsed = parse_po_line("1703297605115*3@7#120:4.5%").unwrap();
+
+        assert_eq!(parsed.page, 7);
+        assert_eq!(parsed.spine, 3);
+        assert_eq!(parsed.char_offset, 120);
+    }
+
+    #[test]
+    fn normalises_second_precision_timestamps() {
+        let parsed = parse_po_line("1703297605*1@0#0:1%").unwrap();
+
+        assert_eq!(parsed.timestamp_ms, 1_703_297_605_000);
+    }
+
+    #[test]
+    fn rejects_a_line_without_a_chapter_or_time() {
+        assert!(parse_po_line("nonsense").is_none());
+    }
+
+    use std::io::Write;
+
+    use zip::write::SimpleFileOptions;
+
+    /// A tiny book with a nested NCX, so the table of contents has to be flattened the same way
+    /// Moon+ does it: the top entry is chapter one and the children follow it.
+    fn write_book(dir: &Path) {
+        let file = std::fs::File::create(dir.join("Book.epub")).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let stored =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let deflated =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+        let files: [(&str, &str, bool); 7] = [
+            ("mimetype", "application/epub+zip", true),
+            (
+                "META-INF/container.xml",
+                r#"<?xml version="1.0"?>
+<container xmlns="urn:oasis:names:tc:opendocument:xmlns:container" version="1.0">
+<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+</container>"#,
+                false,
+            ),
+            (
+                "OEBPS/content.opf",
+                r#"<?xml version="1.0"?>
+<package xmlns="http://www.idpf.org/2007/opf" version="2.0">
+<manifest>
+<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+<item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+<item id="c2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+</manifest>
+<spine toc="ncx"><itemref idref="c1"/><itemref idref="c2"/></spine>
+</package>"#,
+                false,
+            ),
+            (
+                "OEBPS/nav.xhtml",
+                r#"<html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops"><body>
+<nav epub:type="toc"><ol>
+<li><a href="ch1.xhtml">Navigation document title</a></li>
+<li><a href="ch2.xhtml">Navigation document chapter</a></li>
+</ol></nav></body></html>"#,
+                false,
+            ),
+            (
+                "OEBPS/toc.ncx",
+                r#"<?xml version="1.0"?>
+<ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+<navMap>
+<navPoint id="p1"><navLabel><text>Book title</text></navLabel><content src="ch1.xhtml#top"/>
+<navPoint id="p2"><navLabel><text>Chapter one</text></navLabel><content src="ch1.xhtml#one"/></navPoint>
+<navPoint id="p3"><navLabel><text>Chapter two</text></navLabel><content src="ch2.xhtml#two"/></navPoint>
+</navPoint>
+</navMap></ncx>"#,
+                false,
+            ),
+            (
+                "OEBPS/ch1.xhtml",
+                r#"<html xmlns="http://www.w3.org/1999/xhtml"><head><title>x</title></head><body>
+<h1 id="top">Book title</h1><p>Alpha beta gamma delta epsilon zeta eta theta iota kappa.</p>
+<h2 id="one">Chapter one</h2><p>Lambda mu nu xi omicron pi rho sigma tau upsilon phi.</p>
+</body></html>"#,
+                false,
+            ),
+            (
+                "OEBPS/ch2.xhtml",
+                r#"<html xmlns="http://www.w3.org/1999/xhtml"><head><title>y</title></head><body>
+<h2 id="two">Chapter two</h2><p>Chi psi omega, and the last words of the book.</p>
+</body></html>"#,
+                false,
+            ),
+        ];
+
+        for (name, body, is_stored) in files {
+            zip.start_file(name, if is_stored { stored } else { deflated })
+                .unwrap();
+            zip.write_all(body.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    fn library(name: &str) -> Library {
+        let dir = std::env::temp_dir().join(format!("korsynk-moon-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_book(&dir);
+
+        let library = Library::open(&dir, &dir.join("state.json")).unwrap();
+        library.index().unwrap();
+
+        library
+    }
+
+    /// The first chapter of the tiny test book, as Moon+ would report it.
+    fn first() -> Position {
+        Position {
             spine: 1,
-            char_offset,
+            page: 0,
+            char_offset: 0,
+            percentage: 0.001,
+            timestamp_ms: 1_000,
         }
     }
 
-    #[test]
-    fn reuses_a_sample_that_is_close_enough() {
-        let samples = [sample(0.038, 12_270)];
-
-        assert_eq!(moon_coordinates(&samples, 0.0385), Some((1, 12_270)));
+    fn only_book(library: &Library) -> Book {
+        library.store().books().unwrap().into_iter().next().unwrap()
     }
 
     #[test]
-    fn places_a_reader_position_between_two_moon_samples() {
-        let samples = [sample(0.038, 12_270), sample(0.165, 54_404)];
+    fn orders_the_table_of_contents_like_moon_plus() {
+        let library = library("nav");
+        let book = only_book(&library);
 
-        // A reader position halfway between the samples lands halfway between their offsets,
-        // pulled back a little so Moon+ meets it from before.
-        assert_eq!(moon_coordinates(&samples, 0.1015), Some((1, 31_337)));
+        let index = library.moon_index(&book).unwrap();
+        // The book carries both an NCX and a navigation document that disagree; the NCX wins,
+        // because that is the list Moon+ numbers.
+        let titles: Vec<&str> = index.chapters.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(titles, ["Book title", "Chapter one", "Chapter two"]);
+
+        // The nested entries are anchored inside the first spine item, not at its start.
+        assert_eq!(index.chapters[1].spine, 0);
+        assert!(index.chapters[1].offset > 0);
+        assert_eq!(index.chapters[2].spine, 1);
+        // The anchor sits on the heading; the newline before it is text the model counts.
+        assert!(index.chapters[2].offset <= 1);
     }
 
     #[test]
-    fn never_lands_before_the_previous_sample() {
-        let samples = [sample(0.038, 1_000), sample(0.165, 54_404)];
+    fn places_a_moon_position_inside_the_book() {
+        let library = library("place");
+        let book = only_book(&library);
+        let index = library.moon_index(&book).unwrap();
+        let anchor = index.chapters[1].offset;
 
-        // The margin may not push the position into the stretch the sample already covers.
-        assert_eq!(moon_coordinates(&samples, 0.039), Some((1, 1_000)));
+        let progress = library
+            .record_position(
+                "alice",
+                &book,
+                &Position {
+                    spine: 2,
+                    page: 0,
+                    char_offset: 5,
+                    percentage: 0.42,
+                    timestamp_ms: 1_000,
+                },
+                "1000*2@0#5:42%",
+            )
+            .unwrap();
+
+        assert_eq!(progress.spine, 0);
+        assert_eq!(progress.char_offset, anchor + 5);
+        assert!(!progress.xpath.is_empty(), "the reader needs a real XPath");
+        assert!(progress.moon_samples.is_empty());
     }
 
     #[test]
-    fn scales_beyond_the_last_known_sample() {
-        let samples = [sample(0.038, 12_270)];
+    fn hands_moons_own_line_back_untouched() {
+        let library = library("verbatim");
+        let book = only_book(&library);
 
-        assert_eq!(moon_coordinates(&samples, 0.059), Some((1, 17_051)));
+        library
+            .record_position("alice", &book, &first(), "1000*1@0#0:0.1%")
+            .unwrap();
+
+        assert_eq!(
+            library.po_line("alice", &book).unwrap().as_deref(),
+            Some("1000*1@0#0:0.1%")
+        );
     }
 
     #[test]
-    fn stays_put_without_samples() {
-        assert_eq!(moon_coordinates(&[], 0.059), None);
+    fn expresses_a_reader_position_in_moon_coordinates() {
+        let library = library("express");
+        let book = only_book(&library);
+        let index = library.moon_index(&book).unwrap();
+        let second = index.chapters[1].spine;
+        let anchor = index.chapters[1].offset;
+
+        // A reader moved past the second chapter's heading, well beyond Moon+'s own position.
+        let xpath = library
+            .chapter(&book, second)
+            .unwrap()
+            .xpath_for(second, anchor + 7)
+            .unwrap();
+        library
+            .record_upload(
+                "alice",
+                Upload {
+                    document: &book.hash_filename,
+                    xpath: &xpath,
+                    percentage: 0.5,
+                    device: "CrossPoint",
+                    device_id: "crosspoint",
+                    timestamp_ms: 2_000,
+                },
+            )
+            .unwrap();
+        library
+            .record_position("alice", &book, &first(), "1000*1@0#0:0.1%")
+            .unwrap();
+
+        // The reader is ahead, so Moon+ has to be told where it is in its own coordinates:
+        // chapter two (the entry the position sits in), offset seven characters into it.
+        let line = library.po_line("alice", &book).unwrap().unwrap();
+        assert_eq!(line, "2000*2@0#7:50%");
+    }
+
+    #[test]
+    fn forgets_nothing_when_there_is_no_table_of_contents() {
+        let library = library("no-nav");
+        let book = only_book(&library);
+        let lines = library.store().moon_line("alice", &format!("book:{}", book.id));
+        assert!(lines.is_none());
     }
 }

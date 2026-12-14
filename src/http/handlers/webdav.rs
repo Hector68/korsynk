@@ -125,10 +125,8 @@ fn upload(request: &Request, segments: &[&str], username: &str, library: &Librar
             return match library.record_orphan_position(
                 username,
                 name,
-                position.spine,
-                position.char_offset,
-                position.percentage,
-                position.timestamp_ms,
+                &position,
+                body.trim(),
             ) {
                 Ok(()) => StatusCode::CREATED.into_response(),
                 Err(error) => failure(error),
@@ -137,14 +135,7 @@ fn upload(request: &Request, segments: &[&str], username: &str, library: &Librar
         Err(error) => return failure(error),
     };
 
-    match library.record_position(
-        username,
-        &book,
-        position.spine,
-        position.char_offset,
-        position.percentage,
-        position.timestamp_ms,
-    ) {
+    match library.record_position(username, &book, &position, body.trim()) {
         Ok(progress) => {
             tracing::info!(
                 book = %book.filename,

@@ -81,3 +81,67 @@ pub async fn inspect_book(
 
     Ok(())
 }
+
+/// Show how a position maps between Moon+'s `.po` coordinates and the book.
+#[command("library:moon")]
+pub async fn inspect_moon_position(
+    /// Part of the book's filename.
+    book: String,
+    /// Moon+ chapter (1-based table-of-contents entry, `0` for before the first one).
+    #[arg(long)]
+    chapter: Option<usize>,
+    /// Moon+ offset inside that chapter, in characters.
+    #[arg(long, default_value = "0")]
+    offset: u32,
+    library: Inject<Library>,
+    console: &mut Console,
+) -> laravel::Result<()> {
+    let needle = book.to_lowercase();
+    let Some(book) = library
+        .books()?
+        .into_iter()
+        .find(|candidate| candidate.filename.to_lowercase().contains(&needle))
+    else {
+        console.info(format!("No indexed book matches `{book}`."));
+
+        return Ok(());
+    };
+
+    let index = library.moon_index(&book)?;
+    console.info(format!(
+        "{} — {} spine item(s), {} character(s), {} table-of-contents entry/entries",
+        book.filename,
+        book.spine.len(),
+        index.total,
+        index.chapters.len()
+    ));
+
+    for (number, entry) in index.chapters.iter().enumerate() {
+        console.info(format!(
+            "  {:>3} {:>8} chars  spine {:>2} +{:<7} {:.2}%  {}",
+            number + 1,
+            entry.absolute,
+            entry.spine,
+            entry.offset,
+            f64::from(entry.absolute) / f64::from(index.total.max(1)) * 100.0,
+            entry.title
+        ));
+    }
+
+    if let Some(chapter) = chapter {
+        match index.position(chapter, offset) {
+            Some((spine, char_offset)) => {
+                let xpath = library
+                    .chapter(&book, spine)?
+                    .xpath_for(spine, char_offset)
+                    .unwrap_or_default();
+                console.info(format!(
+                    "Moon+ {chapter}@{offset} -> spine {spine} offset {char_offset} -> {xpath}"
+                ));
+            }
+            None => console.info(format!("Moon+ chapter {chapter} is outside the book.")),
+        }
+    }
+
+    Ok(())
+}
