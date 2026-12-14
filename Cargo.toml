@@ -11,11 +11,14 @@ name = "app"
 
 [dependencies]
 base64 = "0.23.1"
-laravel-rust = { version = "0.1" }
+laravel-rust = { version = "0.3" }
+html-escape = "0.2"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 md-5 = "0.11.0"
 mimalloc = "0.1"
 percent-encoding = "2.3.2"
 quick-xml = "0.42.0"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["fs", "macros", "rt-multi-thread"] }

@@ -14,5 +14,9 @@
 .env.*
 !.env.example
 
+# Local cheat sheet for the hosted instance: domain, SSH, MD5 keys, server paths
+/HOSTING.local.md
+*.local.md
+
 *.log
 .DS_Store
