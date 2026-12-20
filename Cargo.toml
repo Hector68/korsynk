@@ -11,7 +11,7 @@ name = "app"
 
 [dependencies]
 base64 = "0.23.1"
-laravel-rust = { version = "0.3" }
+laravel-rust = { version = "0.4", default-features = false }
 html-escape = "0.2"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 md-5 = "0.11.0"

@@ -30,6 +30,8 @@ pub struct Run {
     pub start: u32,
     pub len: u32,
     pub whitespace_only: bool,
+    /// EPUB CFI element steps of the parent, including `<html>` and `<body>` (`/2/4/2/6`).
+    pub cfi_path: Vec<u32>,
 }
 
 #[derive(Debug, Default)]
@@ -74,6 +76,9 @@ struct Parser {
     pending_index: u32,
     pending_start: u32,
     pending: String,
+    /// Positional element counts for EPUB CFI, starting at a virtual document root.
+    cfi_path: Vec<u32>,
+    cfi_counts: Vec<u32>,
 }
 
 impl Parser {
@@ -91,11 +96,22 @@ impl Parser {
             pending_index: 0,
             pending_start: 0,
             pending: String::new(),
+            cfi_path: Vec::new(),
+            cfi_counts: vec![0],
         }
+    }
+
+    fn push_cfi_element(&mut self) {
+        if let Some(count) = self.cfi_counts.last_mut() {
+            *count += 1;
+            self.cfi_path.push(*count * 2);
+        }
+        self.cfi_counts.push(0);
     }
 
     fn open(&mut self, tag: &str, id: Option<&str>) {
         if self.body_depth.is_none() {
+            self.push_cfi_element();
             if tag == "body" {
                 self.body_depth = Some(self.depth);
                 self.frames.push(Frame::default());
@@ -105,6 +121,7 @@ impl Parser {
         }
 
         self.flush();
+        self.push_cfi_element();
         if let Some(id) = id {
             self.chapter
                 .anchors
@@ -131,27 +148,26 @@ impl Parser {
 
     fn close(&mut self, tag: &str) {
         self.depth = self.depth.saturating_sub(1);
-        let Some(body) = self.body_depth else {
-            return;
-        };
-
-        if self.depth == body && tag == "body" {
-            self.flush();
-            self.body_depth = None;
-            self.path.clear();
-            self.frames.clear();
-            self.non_visible = 0;
-            return;
+        if let Some(body) = self.body_depth {
+            if self.depth == body && tag == "body" {
+                self.flush();
+                self.body_depth = None;
+                self.path.clear();
+                self.frames.clear();
+                self.non_visible = 0;
+            } else {
+                if self.non_visible > 0 {
+                    self.non_visible -= 1;
+                }
+                self.flush();
+                self.pending_text = true;
+                self.frames.pop();
+                self.path.pop();
+            }
         }
 
-        let _ = body;
-        if self.non_visible > 0 {
-            self.non_visible -= 1;
-        }
-        self.flush();
-        self.pending_text = true;
-        self.frames.pop();
-        self.path.pop();
+        self.cfi_path.pop();
+        self.cfi_counts.pop();
     }
 
     fn add_text(&mut self, text: &str) {
@@ -203,6 +219,7 @@ impl Parser {
             start,
             len,
             whitespace_only,
+            cfi_path: self.cfi_path.clone(),
         });
 
         self.visible += len;
@@ -273,6 +290,88 @@ pub struct Locator {
     pub char_offset: u32,
 }
 
+/// One end of an EPUB CFI, already resolved to a spine item and a text run path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CfiLocator {
+    pub spine: usize,
+    /// Even CFI steps from `<html>` down to the owning element.
+    pub path: Vec<u32>,
+    /// 1-based text-node index inside the owning element; zero means its first text.
+    pub text_index: u32,
+    pub char_offset: u32,
+}
+
+/// Parses the beginning of a Yandex/EPUB CFI range.
+///
+/// `/6/50!` names the 25th spine item (`/6/2` is the first), and the first comma-separated
+/// branch after `!` is the start of the current page. The end of a range is a page boundary,
+/// not the reading position we want to hand a reader.
+pub fn parse_cfi(cfi: &str) -> Option<CfiLocator> {
+    let cfi = cfi.trim();
+    let cfi = cfi
+        .strip_prefix("epubcfi(")
+        .and_then(|value| value.strip_suffix(')'))
+        .unwrap_or(cfi);
+    let cleaned = strip_assertions(cfi);
+    let (parent, content) = cleaned.split_once('!')?;
+
+    let spine_step = parent
+        .rsplit('/')
+        .find_map(|segment| segment.trim().parse::<u32>().ok())?;
+    if spine_step == 0 || spine_step % 2 != 0 {
+        return None;
+    }
+    let spine = (spine_step / 2).checked_sub(1)? as usize;
+
+    let position = content
+        .split(',')
+        .map(str::trim)
+        .find(|segment| !segment.is_empty())?;
+
+    let mut path = Vec::new();
+    let mut text_index = 0;
+    let mut char_offset = 0;
+    for segment in position.split('/') {
+        let segment = segment.trim();
+        if segment.is_empty() {
+            continue;
+        }
+        let (step_text, offset_text) = segment.split_once(':').unwrap_or((segment, ""));
+        let step: u32 = step_text.trim().parse().ok()?;
+        if step % 2 == 1 {
+            text_index = step.div_ceil(2);
+            char_offset = offset_text.trim().parse().unwrap_or(0);
+        } else {
+            path.push(step);
+        }
+    }
+
+    if path.is_empty() {
+        return None;
+    }
+
+    Some(CfiLocator {
+        spine,
+        path,
+        text_index,
+        char_offset,
+    })
+}
+
+fn strip_assertions(value: &str) -> String {
+    let mut result = String::with_capacity(value.len());
+    let mut depth = 0_usize;
+    for character in value.chars() {
+        match character {
+            '[' => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => result.push(character),
+            _ => {}
+        }
+    }
+    result
+}
+
 impl Chapter {
     /// The XPath the reader would produce for a codepoint offset in this chapter.
     pub fn xpath_for(&self, spine: usize, offset: u32) -> Option<String> {
@@ -300,6 +399,29 @@ impl Chapter {
         }
 
         0
+    }
+
+    /// The codepoint offset an EPUB CFI points at, when this is the file the CFI was made for.
+    pub fn offset_for_cfi(&self, locator: &CfiLocator) -> Option<u32> {
+        let run = self.runs.iter().find(|run| {
+            !run.whitespace_only
+                && run.cfi_path == locator.path
+                && (locator.text_index == 0 || run.text_index == locator.text_index)
+        });
+        if let Some(run) = run {
+            return Some(run.start + locator.char_offset.min(run.len));
+        }
+
+        if locator.text_index == 0 {
+            let run = self
+                .runs
+                .iter()
+                .find(|run| !run.whitespace_only && run.cfi_path.starts_with(&locator.path))?;
+
+            return Some(run.start);
+        }
+
+        None
     }
 }
 
@@ -433,5 +555,62 @@ fn resolve_entity(reference: &quick_xml::events::BytesRef<'_>) -> Option<char> {
         "trade" => Some('\u{2122}'),
         "shy" => Some('\u{ad}'),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Chapter {
+        parse(
+            "<html><head><title>x</title></head><body><div>\
+             <h4>21<br/>Road</h4>\
+             <p>first paragraph</p>\
+             <p>second paragraph</p>\
+             </div></body></html>",
+        )
+    }
+
+    #[test]
+    fn resolves_a_cfi_page_range_by_its_start() {
+        let chapter = sample();
+        let locator = parse_cfi("/6/50!,/2/4/2/2/1:0,/2/4/2/6/1:7").expect("CFI should parse");
+
+        // The first branch after `!` is the start of the page (the heading), not its end.
+        assert_eq!(locator.spine, 24);
+        assert_eq!(locator.path, [2, 4, 2, 2]);
+        assert_eq!(locator.text_index, 1);
+        assert_eq!(locator.char_offset, 0);
+
+        let offset = chapter
+            .offset_for_cfi(&locator)
+            .expect("CFI should resolve");
+        assert_eq!(
+            chapter.xpath_for(locator.spine, offset).unwrap(),
+            "/body/DocFragment[25]/body/div[1]/h4[1]/text()[1].0"
+        );
+
+        let end = parse_cfi("/6/50!,/2/4/2/6/1:7").expect("plain CFI should parse");
+        let offset = chapter.offset_for_cfi(&end).expect("CFI should resolve");
+        assert_eq!(
+            chapter.xpath_for(end.spine, offset).unwrap(),
+            "/body/DocFragment[25]/body/div[1]/p[2]/text()[1].7"
+        );
+    }
+
+    #[test]
+    fn resolves_the_first_cfi_heading_text() {
+        let chapter = sample();
+        let locator = parse_cfi("epubcfi(/6/50!,/2/4/2/2/1:0)").expect("CFI should parse");
+        let offset = chapter
+            .offset_for_cfi(&locator)
+            .expect("CFI should resolve");
+
+        assert_eq!(locator.spine, 24);
+        assert_eq!(
+            chapter.xpath_for(locator.spine, offset).unwrap(),
+            "/body/DocFragment[25]/body/div[1]/h4[1]/text()[1].0"
+        );
     }
 }

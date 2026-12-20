@@ -245,9 +245,10 @@ impl Library {
     /// Copies a Yandex Books position onto the record.
     ///
     /// Yandex reports whole percentages and a CFI that only means anything against its own copy of
-    /// the file. Once that copy is the one on disk, the percentage lands inside the right chapter
-    /// and the CFI is kept for an exact mapping later; before then the position waits under the
-    /// document id and is adopted as soon as the catalog serves the book.
+    /// the file. When that file is the one on disk the CFI pins the exact spine item and the start
+    /// of the current page, so the position lands within a page instead of overshooting a chapter
+    /// boundary after the percentage is rounded. The percentage remains the fallback until the
+    /// book is downloaded and indexed.
     pub fn apply_yandex_position(
         &self,
         username: &str,
@@ -260,17 +261,33 @@ impl Library {
 
         let (book_key, book_id, spine, char_offset, xpath) = match &book {
             Some(book) => {
-                let (spine, intra) = book.locate(percentage);
+                let cfi_placed = match cfi.as_deref().and_then(text::parse_cfi) {
+                    Some(locator) if locator.spine < book.spine.len() => {
+                        let chapter = self.chapter(book, locator.spine)?;
+                        chapter
+                            .offset_for_cfi(&locator)
+                            .map(|offset| (locator.spine, offset))
+                    }
+                    _ => None,
+                };
+
+                let (spine, char_offset) = match cfi_placed {
+                    Some(position) => position,
+                    None => {
+                        let (spine, intra) = book.locate(percentage);
+                        let chapter = self.chapter(book, spine)?;
+                        (spine, (f64::from(chapter.total) * intra).round() as u32)
+                    }
+                };
                 let chapter = self.chapter(book, spine)?;
-                let offset = (f64::from(chapter.total) * intra).round() as u32;
                 let xpath = chapter
-                    .xpath_for(spine, offset)
+                    .xpath_for(spine, char_offset)
                     .unwrap_or_else(|| format!("/body/DocFragment[{}]/body", spine + 1));
                 (
                     format!("book:{}", book.id),
                     Some(book.id),
                     spine,
-                    offset,
+                    char_offset,
                     xpath,
                 )
             }
@@ -549,7 +566,8 @@ impl Library {
                 return Ok(self.store.moon_line(username, &book_key));
             }
         };
-        let Some((chapter, offset)) = index.coordinates(progress.spine, progress.char_offset) else {
+        let Some((chapter, offset)) = index.coordinates(progress.spine, progress.char_offset)
+        else {
             // Without a table of contents there is no honest way to place Moon+, so it keeps the
             // position it already had instead of being sent somewhere invented.
             return Ok(self.store.moon_line(username, &book_key));
@@ -594,8 +612,7 @@ impl Library {
         raw: &str,
     ) -> laravel::Result<()> {
         let book_key = format!("po:{name}");
-        self.store
-            .remember_moon_line(username, &book_key, raw)?;
+        self.store.remember_moon_line(username, &book_key, raw)?;
 
         let progress = Progress {
             book_key,
@@ -1045,7 +1062,53 @@ mod tests {
     fn forgets_nothing_when_there_is_no_table_of_contents() {
         let library = library("no-nav");
         let book = only_book(&library);
-        let lines = library.store().moon_line("alice", &format!("book:{}", book.id));
+        let lines = library
+            .store()
+            .moon_line("alice", &format!("book:{}", book.id));
         assert!(lines.is_none());
+    }
+
+    #[test]
+    fn places_a_yandex_position_from_its_cfi() {
+        let dir = std::env::temp_dir().join(format!("korsynk-yandex-cfi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        write_book(&dir);
+
+        let library = Library::open(&dir, &dir.join("state.json")).unwrap();
+        library
+            .index_with_origin(&dir.join("Book.epub"), Some("doc-cfi"), None)
+            .unwrap();
+        let book = only_book(&library);
+        let cfi = "/6/2!,/2/4/4/1:5,/2/4/8/1:7";
+
+        let applied = library
+            .apply_yandex_position("alice", "doc-cfi", 0.95, Some(cfi.to_owned()), 1_000)
+            .unwrap();
+        assert!(applied);
+
+        let progress = library
+            .progress("alice", &format!("book:{}", book.id))
+            .unwrap()
+            .unwrap();
+        // Percentage 95% would land in the last spine item; the CFI pins the first one.
+        assert_eq!(progress.spine, 0);
+        assert_eq!(progress.xpath, "/body/DocFragment[1]/body/p[1]/text()[1].5");
+
+        // Re-applying a better mapping with the same percentage and clock repairs an old record.
+        let improved = "/6/2!,/2/4/2/1:4,/2/4/8/1:7";
+        let applied = library
+            .apply_yandex_position("alice", "doc-cfi", 0.95, Some(improved.to_owned()), 1_000)
+            .unwrap();
+        assert!(applied);
+
+        let progress = library
+            .progress("alice", &format!("book:{}", book.id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            progress.xpath,
+            "/body/DocFragment[1]/body/h1[1]/text()[1].4"
+        );
     }
 }

@@ -388,7 +388,16 @@ impl Store {
         if let Some(existing) = existing {
             let forward = progress.percentage > existing.percentage + POSITION_EPSILON;
             let same = (progress.percentage - existing.percentage).abs() <= POSITION_EPSILON;
-            if !forward && !(same && progress.timestamp_ms > existing.timestamp_ms) {
+            // A CFI mapping can become more precise after a deploy without the percentage or the
+            // Yandex `accessed_at` second changing. A newer mapping from the same device wins
+            // that tie once, while the unchanged record is left alone on every later poll.
+            let remapped = same
+                && progress.timestamp_ms == existing.timestamp_ms
+                && progress.device_id == existing.device_id
+                && (progress.spine != existing.spine
+                    || progress.char_offset != existing.char_offset
+                    || progress.xpath != existing.xpath);
+            if !forward && !(same && (progress.timestamp_ms > existing.timestamp_ms || remapped)) {
                 return Ok(false);
             }
         }
